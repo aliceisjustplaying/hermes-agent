@@ -6764,7 +6764,7 @@ class HermesCLI:
                         border_style=_resp_color,
                         style=_resp_text,
                         box=rich_box.HORIZONTALS,
-                        padding=(1, 4),
+                        padding=(0, 1) if getattr(self, 'compact', False) else (1, 4),
                     ))
                 else:
                     _cprint("  (No response generated)")
@@ -9308,7 +9308,7 @@ class HermesCLI:
                         border_style=_resp_color,
                         style=_resp_text,
                         box=rich_box.HORIZONTALS,
-                        padding=(1, 4),
+                        padding=(0, 1) if getattr(self, 'compact', False) else (1, 4),
                     ))
 
 
