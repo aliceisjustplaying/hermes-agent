@@ -158,6 +158,42 @@ async def test_registers_native_restart_slash_command(adapter):
     )
 
 
+@pytest.mark.asyncio
+async def test_model_slash_accepts_provider_argument(adapter):
+    adapter._run_simple_slash = AsyncMock()
+    adapter._register_slash_commands()
+
+    interaction = SimpleNamespace()
+    await adapter._client.tree.commands["model"](
+        interaction,
+        name="claude-opus-4-6",
+        provider="anthropic",
+    )
+
+    adapter._run_simple_slash.assert_awaited_once_with(
+        interaction,
+        "/model claude-opus-4-6 --provider anthropic",
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_slash_accepts_provider_only(adapter):
+    adapter._run_simple_slash = AsyncMock()
+    adapter._register_slash_commands()
+
+    interaction = SimpleNamespace()
+    await adapter._client.tree.commands["model"](
+        interaction,
+        name="",
+        provider="anthropic",
+    )
+
+    adapter._run_simple_slash.assert_awaited_once_with(
+        interaction,
+        "/model --provider anthropic",
+    )
+
+
 # ------------------------------------------------------------------
 # Auto-registration from COMMAND_REGISTRY
 # ------------------------------------------------------------------
@@ -980,4 +1016,3 @@ def test_register_skill_command_autocomplete_filters_by_name_and_description(ada
     # (covered in other tests). The autocomplete filter itself is exercised
     # via direct function call in the real-discord integration path.
     assert skill_cmd.callback is not None
-
