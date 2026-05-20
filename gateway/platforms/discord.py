@@ -706,6 +706,10 @@ class DiscordAdapter(BasePlatformAdapter):
             async def on_ready():
                 logger.info("[%s] Connected as %s", adapter_self.name, adapter_self._client.user)
 
+                # Register persistent views so button clicks work after restarts
+                # (TodoActionView uses on_interaction handler below, not add_view,
+                # because custom_ids contain dynamic task IDs)
+
                 # Resolve any usernames in the allowed list to numeric IDs
                 await adapter_self._resolve_allowed_usernames()
                 adapter_self._ready_event.set()
@@ -715,6 +719,201 @@ class DiscordAdapter(BasePlatformAdapter):
                 adapter_self._post_connect_task = asyncio.create_task(
                     adapter_self._run_post_connect_initialization()
                 )
+
+            @self._client.event
+            async def on_interaction(interaction: "discord.Interaction"):
+                """Handle Todoist digest selectors/buttons (custom_id starts with 'todo:')."""
+                if interaction.type != discord.InteractionType.component:
+                    return
+                cid = interaction.data.get("custom_id", "") if interaction.data else ""
+                if not cid.startswith("todo:"):
+                    return
+
+                import json as _json
+                from pathlib import Path as _Path
+
+                state_dir = _Path("/workspace/.hermes/todo-digest-state")
+                todoist_bin = "/etc/profiles/per-user/agent/bin/todoist"
+
+                def _state_path(message_id: int | str) -> _Path:
+                    return state_dir / f"{message_id}.json"
+
+                def _action_label(action: str | None) -> str:
+                    return {
+                        "done": "✅ selected: done",
+                        "tomorrow": "➡️ selected: tomorrow",
+                        "delete": "❌ selected: delete",
+                        "ask": "❓ selected: ask me",
+                    }.get(action or "", "choose: ✅ done · ➡️ tomorrow · ❌ delete · ❓ ask")
+
+                def _load_state() -> dict:
+                    path = _state_path(interaction.message.id)
+                    if path.exists():
+                        try:
+                            return _json.loads(path.read_text())
+                        except Exception as exc:
+                            logger.warning("todo digest: failed to read state %s: %s", path, exc)
+                    return {
+                        "version": 1,
+                        "total": 0,
+                        "offset": 0,
+                        "tasks": [],
+                        "choices": {},
+                        "processed": False,
+                    }
+
+                def _save_state(state: dict) -> None:
+                    state_dir.mkdir(parents=True, exist_ok=True)
+                    _state_path(interaction.message.id).write_text(
+                        _json.dumps(state, ensure_ascii=False, indent=2)
+                    )
+
+                def _render_content(state: dict) -> str:
+                    tasks = state.get("tasks", [])
+                    choices = state.get("choices", {})
+                    total = state.get("total") or len(tasks)
+                    offset = state.get("offset", 0)
+                    title = "📋 **Today's Tasks**"
+                    if total > len(tasks):
+                        title += f" ({offset + 1}–{offset + len(tasks)} of {total})"
+                    else:
+                        title += f" ({total} item{'s' if total != 1 else ''})"
+                    lines = [title, ""]
+                    for local_i, task in enumerate(tasks, 1):
+                        idx = offset + local_i
+                        proj = f" `{task.get('project')}`" if task.get("project") else ""
+                        lines.append(f"{task.get('p_emoji', '⚪')} **{idx}.** {task.get('name', task.get('id', 'task'))}{proj}")
+                        lines.append(f"   ↳ {_action_label(choices.get(task.get('id')))}")
+                    lines.append("")
+                    if state.get("processed"):
+                        lines.append("✅ Processed. Buttons disabled.")
+                    else:
+                        lines.append("Pick actions, then hit **Process selected actions** once.")
+                    return "\n".join(lines)
+
+                async def _run_todoist(*args: str) -> tuple[bool, str]:
+                    import os as _os
+                    env = {**_os.environ, "NO_COLOR": "1"}
+                    proc = await asyncio.create_subprocess_exec(
+                        todoist_bin,
+                        *args,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                    try:
+                        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+                    except asyncio.TimeoutError:
+                        proc.kill()
+                        return False, "timed out"
+                    output = (stderr or stdout).decode(errors="replace").strip()
+                    if proc.returncode != 0:
+                        logger.warning("todo digest: todoist %s failed: %s", " ".join(args), output)
+                    return proc.returncode == 0, output
+
+                if cid.startswith("todo:choose:"):
+                    parts = cid.split(":", 3)
+                    if len(parts) != 4:
+                        return
+                    _, _, todoist_id, _idx = parts
+                    values = interaction.data.get("values") or []
+                    if not values:
+                        return
+                    action = values[0]
+                    if action not in {"done", "tomorrow", "delete", "ask"}:
+                        return
+
+                    await interaction.response.defer()
+                    state = _load_state()
+                    state.setdefault("choices", {})[todoist_id] = action
+                    _save_state(state)
+                    try:
+                        await interaction.edit_original_response(content=_render_content(state))
+                    except Exception as exc:
+                        logger.warning("todo digest: failed to update selection: %s", exc)
+                    return
+
+                if cid == "todo:process":
+                    await interaction.response.defer()
+                    state = _load_state()
+                    if state.get("processed"):
+                        await interaction.followup.send("Already processed.", ephemeral=True)
+                        return
+                    tasks = state.get("tasks", [])
+                    choices = state.get("choices", {})
+                    selected = [(task, choices.get(task.get("id"))) for task in tasks if choices.get(task.get("id"))]
+                    if not selected:
+                        await interaction.followup.send("Pick at least one action first.", ephemeral=True)
+                        return
+
+                    results: list[str] = []
+                    all_ok = True
+                    for task, action in selected:
+                        todoist_id = task.get("id")
+                        name = task.get("name", todoist_id)
+                        if action == "done":
+                            ok, err = await _run_todoist("close", todoist_id)
+                            results.append(("✅" if ok else "⚠️") + f" done — {name}")
+                        elif action == "tomorrow":
+                            ok, err = await _run_todoist("modify", "-d", "tomorrow", todoist_id)
+                            results.append(("➡️" if ok else "⚠️") + f" tomorrow — {name}")
+                        elif action == "delete":
+                            ok, err = await _run_todoist("delete", todoist_id)
+                            results.append(("❌" if ok else "⚠️") + f" deleted — {name}")
+                        elif action == "ask":
+                            ok, err = True, ""
+                            results.append(f"❓ discuss — {name}")
+                        else:
+                            continue
+                        if not ok:
+                            all_ok = False
+                            logger.warning("todo digest: action %s failed for %s: %s", action, todoist_id, err)
+
+                    if all_ok:
+                        state["processed"] = True
+                    _save_state(state)
+                    try:
+                        if all_ok:
+                            await interaction.edit_original_response(
+                                content=_render_content(state),
+                                view=None,
+                            )
+                        else:
+                            await interaction.edit_original_response(content=_render_content(state))
+                    except Exception as exc:
+                        logger.warning("todo digest: failed to update processed message: %s", exc)
+                    await interaction.followup.send("\n".join(results), ephemeral=True)
+                    return
+
+                # Backward-compatible support for old immediate-action buttons.
+                parts = cid.split(":", 2)
+                if len(parts) != 3:
+                    return
+                _, action, todoist_id = parts
+                await interaction.response.defer()
+                original = interaction.message.content or ""
+                ok = False
+                suffix = ""
+                if action == "done":
+                    ok, _ = await _run_todoist("close", todoist_id)
+                    suffix = "  ✅ ~~done~~"
+                elif action == "tomorrow":
+                    ok, _ = await _run_todoist("modify", "-d", "tomorrow", todoist_id)
+                    suffix = "  ➡️ *bumped to tomorrow*"
+                elif action == "delete":
+                    ok, _ = await _run_todoist("delete", todoist_id)
+                    suffix = "  ❌ ~~deleted~~"
+                elif action == "ask":
+                    await interaction.followup.send(
+                        f"❓ <@{interaction.user.id}> wants to discuss: {original}"
+                    )
+                    return
+                if ok:
+                    await interaction.edit_original_response(content=original + suffix, view=None)
+                else:
+                    await interaction.followup.send(
+                        f"❌ Todoist command failed for `{todoist_id}`.", ephemeral=True,
+                    )
 
             @self._client.event
             async def on_message(message: DiscordMessage):
@@ -5681,6 +5880,125 @@ def _define_discord_view_classes() -> None:
             self.resolved = True
             for child in self.children:
                 child.disabled = True
+
+    class TodoActionView(discord.ui.View):
+        """
+        Persistent button view for daily todo task actions.
+
+        Each message in the daily todo digest gets one of these views with 4 buttons:
+        ✅ Done, ➡️ Tomorrow, ❌ Delete, ❓ Ask me about this.
+
+        The todoist task ID is encoded in the custom_id of each button so the view
+        is stateless and survives bot restarts.
+
+        Register on bot startup via: client.add_view(TodoActionView())
+        Then when posting a task message, create a per-task view:
+            view = TodoActionView.for_task(todoist_id)
+            await channel.send(content, view=view)
+        """
+
+        _VENV_ACTIVATE = "source /workspace/.hermes/venv/bin/activate"
+
+        def __init__(self):
+            super().__init__(timeout=None)  # persistent — survives restarts
+
+        @classmethod
+        def for_task(cls, todoist_id: str) -> "TodoActionView":
+            """Create a view with buttons wired to a specific todoist task ID."""
+            view = cls()
+            # Replace placeholder custom_ids with real task ID
+            for child in view.children:
+                if hasattr(child, "custom_id") and child.custom_id and ":PLACEHOLDER" in child.custom_id:
+                    child.custom_id = child.custom_id.replace("PLACEHOLDER", todoist_id)
+            return view
+
+        def _parse_custom_id(self, custom_id: str):
+            """Parse 'todo:ACTION:TODOIST_ID' → (action, todoist_id)."""
+            parts = custom_id.split(":", 2)
+            if len(parts) != 3 or parts[0] != "todo":
+                return None, None
+            return parts[1], parts[2]
+
+        async def _run_todoist(self, args: str) -> bool:
+            """Run a todoist CLI command asynchronously. Returns True on success."""
+            import asyncio as _asyncio
+            cmd = f"{self._VENV_ACTIVATE} && todoist {args}"
+            proc = await _asyncio.create_subprocess_shell(
+                cmd,
+                stdout=_asyncio.subprocess.PIPE,
+                stderr=_asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await _asyncio.wait_for(proc.communicate(), timeout=15)
+            except _asyncio.TimeoutError:
+                proc.kill()
+                return False
+            if proc.returncode != 0:
+                logger.warning("TodoActionView: todoist %s failed: %s", args, stderr.decode())
+            return proc.returncode == 0
+
+        @discord.ui.button(label="✅ Done", style=discord.ButtonStyle.green, custom_id="todo:done:PLACEHOLDER")
+        async def btn_done(self, interaction: discord.Interaction, button: discord.ui.Button):
+            _, todoist_id = self._parse_custom_id(button.custom_id)
+            if not todoist_id or todoist_id == "PLACEHOLDER":
+                await interaction.response.send_message("No task ID.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            ok = await self._run_todoist(f"close {todoist_id}")
+            if ok:
+                for child in self.children:
+                    child.disabled = True
+                await interaction.edit_original_response(
+                    content=interaction.message.content + "  ~~done~~", view=self
+                )
+            else:
+                await interaction.followup.send("❌ Failed to close task in Todoist.", ephemeral=True)
+
+        @discord.ui.button(label="➡️ Tomorrow", style=discord.ButtonStyle.primary, custom_id="todo:tomorrow:PLACEHOLDER")
+        async def btn_tomorrow(self, interaction: discord.Interaction, button: discord.ui.Button):
+            _, todoist_id = self._parse_custom_id(button.custom_id)
+            if not todoist_id or todoist_id == "PLACEHOLDER":
+                await interaction.response.send_message("No task ID.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            ok = await self._run_todoist(f"modify -d tomorrow {todoist_id}")
+            if ok:
+                for child in self.children:
+                    child.disabled = True
+                await interaction.edit_original_response(
+                    content=interaction.message.content + "  ➡️ tomorrow", view=self
+                )
+            else:
+                await interaction.followup.send("❌ Failed to reschedule.", ephemeral=True)
+
+        @discord.ui.button(label="❌ Delete", style=discord.ButtonStyle.danger, custom_id="todo:delete:PLACEHOLDER")
+        async def btn_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
+            _, todoist_id = self._parse_custom_id(button.custom_id)
+            if not todoist_id or todoist_id == "PLACEHOLDER":
+                await interaction.response.send_message("No task ID.", ephemeral=True)
+                return
+            await interaction.response.defer()
+            ok = await self._run_todoist(f"delete {todoist_id}")
+            if ok:
+                for child in self.children:
+                    child.disabled = True
+                await interaction.edit_original_response(
+                    content=interaction.message.content + "  ~~deleted~~", view=self
+                )
+            else:
+                await interaction.followup.send("❌ Failed to delete.", ephemeral=True)
+
+        @discord.ui.button(label="❓ Ask me", style=discord.ButtonStyle.secondary, custom_id="todo:ask:PLACEHOLDER")
+        async def btn_ask(self, interaction: discord.Interaction, button: discord.ui.Button):
+            _, todoist_id = self._parse_custom_id(button.custom_id)
+            if not todoist_id or todoist_id == "PLACEHOLDER":
+                await interaction.response.send_message("No task ID.", ephemeral=True)
+                return
+            button.disabled = True
+            await interaction.response.edit_message(view=self)
+            await interaction.followup.send(
+                f"❓ <@{interaction.user.id}> what's up with todoist task `{todoist_id}`?"
+            )
 
 
 if DISCORD_AVAILABLE:
